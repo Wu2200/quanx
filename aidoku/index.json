@@ -4,9 +4,9 @@
     {
       "id": "zh.miwumh",
       "name": "迷雾漫画",
-      "version": 1,
+      "version": 2,
       "iconURL": "icons/zh.miwumh.png",
-      "downloadURL": "sources/zh.miwumh-v1.aix",
+      "downloadURL": "sources/zh.miwumh-v2.aix",
       "languages": ["zh"],
       "contentRating": 2,
       "altNames": ["MIWU", "MIWU迷雾漫画"],

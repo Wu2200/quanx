@@ -2,27 +2,148 @@
 use aidoku::{
 	alloc::{String, Vec},
 	imports::{
+		defaults::{defaults_get, defaults_get_map},
 		html::Document,
 		net::Request,
 		std::{current_date, parse_date},
 	},
 	prelude::*,
-	Chapter, ContentRating, DeepLinkHandler, DeepLinkResult, FilterValue, Home, HomeComponent,
-	HomeComponentValue, HomeLayout, ImageRequestProvider, Link, Listing, ListingKind,
-	ListingProvider, Manga, MangaPageResult, MangaStatus, Page, PageContent, PageContext, Result,
-	Source, Viewer,
+	BasicLoginHandler, Chapter, ContentRating, DeepLinkHandler, DeepLinkResult, FilterValue,
+	Home, HomeComponent, HomeComponentValue, HomeLayout, ImageRequestProvider, Link, Listing,
+	ListingKind, ListingProvider, Manga, MangaPageResult, MangaStatus, Page, PageContent,
+	PageContext, Result, Source, Viewer, WebLoginHandler,
 };
 
 const BASE_URL: &str = "https://miwumh.com";
-const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+const AJAX_URL: &str = "https://miwumh.com/wp-admin/admin-ajax.php";
 
 struct MiwuSource;
 
+fn build_web_cookie_header() -> Option<String> {
+	let map = defaults_get_map("web_login")?;
+	let mut parts = Vec::new();
+	for (k, v) in map {
+		if k == "cf_clearance" || k.starts_with("__cf") || v.is_empty() {
+			continue;
+		}
+		parts.push(format!("{k}={v}"));
+	}
+	if parts.is_empty() {
+		None
+	} else {
+		Some(parts.join("; "))
+	}
+}
+
+fn attach_auth_cookies(mut req: Request) -> Request {
+	if let Some(cookie) = build_web_cookie_header() {
+		req = req.header("Cookie", &cookie);
+	}
+	req
+}
+
 fn get_html(url: &str) -> Result<Document> {
-	Ok(Request::get(url)?
-		.header("User-Agent", USER_AGENT)
-		.header("Referer", BASE_URL)
-		.html()?)
+	let req = attach_auth_cookies(Request::get(url)?);
+	Ok(req.html()?)
+}
+
+fn extract_json_string(text: &str, key: &str) -> Option<String> {
+	let pattern = format!("\"{key}\"");
+	let start = text.find(&pattern)? + pattern.len();
+	let rest = text[start..].trim_start();
+	let rest = rest.strip_prefix(':')?.trim_start();
+	let rest = rest.strip_prefix('"')?;
+	let mut out = String::new();
+	let mut escaped = false;
+	for c in rest.chars() {
+		if escaped {
+			out.push(c);
+			escaped = false;
+		} else if c == '\\' {
+			escaped = true;
+		} else if c == '"' {
+			return Some(out);
+		} else {
+			out.push(c);
+		}
+	}
+	None
+}
+
+fn fetch_login_nonce(fallback_html: Option<&str>) -> String {
+	let req = attach_auth_cookies(Request::post(AJAX_URL).unwrap())
+		.header("Content-Type", "application/x-www-form-urlencoded")
+		.header("X-Requested-With", "XMLHttpRequest")
+		.header("Origin", BASE_URL)
+		.header("Referer", &format!("{BASE_URL}/"))
+		.body("action=wp_manga_refresh_nonce");
+	if let Ok(text) = req.string() {
+		if let Some(nonce) = extract_json_string(&text, "nonce") {
+			if !nonce.is_empty() {
+				return nonce;
+			}
+		}
+	}
+	if let Some(html) = fallback_html {
+		if let Some(idx) = html.find("var manga") {
+			if let Some(nonce) = extract_json_string(&html[idx..], "nonce") {
+				return nonce;
+			}
+		}
+		if let Some(nonce) = extract_json_string(html, "nonce") {
+			return nonce;
+		}
+	}
+	String::new()
+}
+
+fn perform_basic_login(username: &str, password: &str) -> Result<bool> {
+	let home_text = Request::get(&format!("{BASE_URL}/"))?.string().ok();
+	let nonce = fetch_login_nonce(home_text.as_deref());
+	let body = format!(
+		"action=wp_manga_signin&login={}&pass={}&rememberme=forever&g-recaptcha-response=&nonce={}",
+		encode_uri(username),
+		encode_uri(password),
+		encode_uri(&nonce)
+	);
+	let resp = Request::post(AJAX_URL)?
+		.header("Content-Type", "application/x-www-form-urlencoded")
+		.header("X-Requested-With", "XMLHttpRequest")
+		.header("Origin", BASE_URL)
+		.header("Referer", &format!("{BASE_URL}/"))
+		.body(body)
+		.send()?;
+	let has_wp_cookie = resp
+		.get_header("Set-Cookie")
+		.map(|v| v.contains("wordpress_logged_in_"))
+		.unwrap_or(false);
+	let resp_text = resp.get_string().unwrap_or_default();
+	let json_success =
+		resp_text.contains("\"success\":true") || resp_text.contains("\"success\": true");
+	if has_wp_cookie || json_success {
+		return Ok(true);
+	}
+	if let Ok(check) = Request::get(&format!("{BASE_URL}/"))?.html() {
+		return Ok(check.select_first("body.logged-in").is_some());
+	}
+	Ok(false)
+}
+
+fn try_auto_relogin() -> bool {
+	let is_logged_in = defaults_get::<String>("login").as_deref() == Some("logged_in");
+	if !is_logged_in {
+		return false;
+	}
+	let Some(username) = defaults_get::<String>("login.username") else {
+		return false;
+	};
+	let Some(password) = defaults_get::<String>("login.password") else {
+		return false;
+	};
+	if username.is_empty() || password.is_empty() {
+		return false;
+	}
+	perform_basic_login(&username, &password).unwrap_or(false)
 }
 
 fn encode_uri(input: &str) -> String {
@@ -317,7 +438,14 @@ impl Source for MiwuSource {
 		needs_chapters: bool,
 	) -> Result<Manga> {
 		let url = full_url(&manga.key);
-		let html = get_html(&url)?;
+		let mut html = get_html(&url)?;
+
+		if html.select_first("body.logged-in").is_none()
+			&& html.select_first(".mkjp-ea-badge").is_some()
+			&& try_auto_relogin()
+		{
+			html = get_html(&url)?;
+		}
 
 		if needs_details {
 			if let Some(title) = html.select_first(".mkjp-mh__title").and_then(|el| el.text()) {
@@ -430,10 +558,15 @@ impl Source for MiwuSource {
 
 	fn get_page_list(&self, _manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
 		let url = full_url(&chapter.key);
-		let html = get_html(&url)?;
+		let mut html = get_html(&url)?;
 
 		if html.select_first(".mkjp-ea-lock").is_some() {
-			bail!("本章节需要登录后阅读，请在图源设置中登录迷雾漫画账号");
+			if try_auto_relogin() {
+				html = get_html(&url)?;
+			}
+			if html.select_first(".mkjp-ea-lock").is_some() {
+				bail!("本章节需要登录后阅读，请在图源设置中登录迷雾漫画账号");
+			}
 		}
 
 		let mut pages = Vec::new();
@@ -498,14 +631,6 @@ impl Home for MiwuSource {
 			},
 			1,
 		)?;
-		let rankings_res = self.get_manga_list(
-			Listing {
-				id: String::from("rankings"),
-				name: String::from("排行榜"),
-				kind: ListingKind::Default,
-			},
-			1,
-		)?;
 
 		let mut components = Vec::new();
 		if !latest_res.entries.is_empty() {
@@ -522,21 +647,30 @@ impl Home for MiwuSource {
 				},
 			});
 		}
-		if !rankings_res.entries.is_empty() {
-			components.push(HomeComponent {
-				title: Some(String::from("排行榜")),
-				subtitle: None,
-				value: HomeComponentValue::MangaList {
-					ranking: true,
-					page_size: Some(5),
-					entries: rankings_res.entries.into_iter().map(Link::from).collect(),
-					listing: Some(Listing {
-						id: String::from("rankings"),
-						name: String::from("排行榜"),
-						kind: ListingKind::Default,
-					}),
-				},
-			});
+		if let Ok(rankings_res) = self.get_manga_list(
+			Listing {
+				id: String::from("rankings"),
+				name: String::from("排行榜"),
+				kind: ListingKind::Default,
+			},
+			1,
+		) {
+			if !rankings_res.entries.is_empty() {
+				components.push(HomeComponent {
+					title: Some(String::from("排行榜")),
+					subtitle: None,
+					value: HomeComponentValue::MangaList {
+						ranking: true,
+						page_size: Some(5),
+						entries: rankings_res.entries.into_iter().map(Link::from).collect(),
+						listing: Some(Listing {
+							id: String::from("rankings"),
+							name: String::from("排行榜"),
+							kind: ListingKind::Default,
+						}),
+					},
+				});
+			}
 		}
 		Ok(HomeLayout { components })
 	}
@@ -544,9 +678,7 @@ impl Home for MiwuSource {
 
 impl ImageRequestProvider for MiwuSource {
 	fn get_image_request(&self, url: String, _context: Option<PageContext>) -> Result<Request> {
-		Ok(Request::get(&url)?
-			.header("User-Agent", USER_AGENT)
-			.header("Referer", BASE_URL))
+		Ok(attach_auth_cookies(Request::get(&url)?).header("Referer", &format!("{BASE_URL}/")))
 	}
 }
 
@@ -569,10 +701,30 @@ impl DeepLinkHandler for MiwuSource {
 	}
 }
 
+impl BasicLoginHandler for MiwuSource {
+	fn handle_basic_login(&self, _key: String, username: String, password: String) -> Result<bool> {
+		perform_basic_login(&username, &password)
+	}
+}
+
+impl WebLoginHandler for MiwuSource {
+	fn handle_web_login(
+		&self,
+		_key: String,
+		cookies: aidoku::HashMap<String, String>,
+	) -> Result<bool> {
+		Ok(cookies
+			.keys()
+			.any(|k| k.starts_with("wordpress_logged_in_")))
+	}
+}
+
 register_source!(
 	MiwuSource,
 	ListingProvider,
 	Home,
 	ImageRequestProvider,
-	DeepLinkHandler
+	DeepLinkHandler,
+	BasicLoginHandler,
+	WebLoginHandler
 );

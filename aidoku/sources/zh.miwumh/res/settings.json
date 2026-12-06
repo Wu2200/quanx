@@ -2,12 +2,18 @@
   {
     "type": "group",
     "title": "账号",
-    "footer": "部分章节需要登录迷雾漫画账号后才能阅读。",
+    "footer": "部分章节需要登录迷雾漫画账号后才能阅读。推荐使用账号密码登录；若提示登录失败，可先清除缓存或使用网页登录。",
     "items": [
       {
         "type": "login",
         "key": "login",
-        "title": "登录迷雾漫画",
+        "title": "账号密码登录",
+        "method": "basic"
+      },
+      {
+        "type": "login",
+        "key": "web_login",
+        "title": "网页登录（备用）",
         "method": "web",
         "url": "https://miwumh.com/",
         "clearCookiesOnLogOut": true
