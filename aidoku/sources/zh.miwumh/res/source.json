@@ -7,7 +7,7 @@
     "url": "https://miwumh.com",
     "languages": ["zh"],
     "contentRating": 2,
-    "minAppVersion": "0.7"
+    "minAppVersion": "0.7.1"
   },
   "listings": [
     { "id": "latest", "name": "最新更新", "kind": 0 },

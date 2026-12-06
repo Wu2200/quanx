@@ -11,7 +11,7 @@
       "contentRating": 2,
       "altNames": ["MIWU", "MIWU迷雾漫画"],
       "baseURL": "https://miwumh.com",
-      "minAppVersion": "0.7"
+      "minAppVersion": "0.7.1"
     }
   ]
 }
