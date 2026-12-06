@@ -3,21 +3,51 @@ use aidoku::{
 	alloc::{String, Vec},
 	imports::{
 		defaults::{defaults_get, defaults_get_map},
-		html::Document,
+		html::{Document, Element},
 		net::Request,
 		std::{current_date, parse_date},
 	},
 	prelude::*,
-	BasicLoginHandler, Chapter, ContentRating, DeepLinkHandler, DeepLinkResult, FilterValue,
-	Home, HomeComponent, HomeComponentValue, HomeLayout, ImageRequestProvider, Link, Listing,
-	ListingKind, ListingProvider, Manga, MangaPageResult, MangaStatus, Page, PageContent,
+	BaseUrlProvider, BasicLoginHandler, Chapter, ContentRating, DeepLinkHandler, DeepLinkResult,
+	FilterValue, Home, HomeComponent, HomeComponentValue, HomeLayout, ImageRequestProvider, Link,
+	Listing, ListingKind, ListingProvider, Manga, MangaPageResult, MangaStatus, Page, PageContent,
 	PageContext, Result, Source, Viewer, WebLoginHandler,
 };
 
-const BASE_URL: &str = "https://miwumh.com";
-const AJAX_URL: &str = "https://miwumh.com/wp-admin/admin-ajax.php";
+const DEFAULT_BASE_URL: &str = "https://miwumh.com";
 
 struct MiwuSource;
+
+fn normalize_base_url(input: &str) -> String {
+	let trimmed = input.trim();
+	if trimmed.is_empty() {
+		return String::from(DEFAULT_BASE_URL);
+	}
+	let lower = trimmed.to_ascii_lowercase();
+	let (scheme, rest) = if lower.starts_with("https://") {
+		("https://", &trimmed[8..])
+	} else if lower.starts_with("http://") {
+		("http://", &trimmed[7..])
+	} else {
+		("https://", trimmed)
+	};
+	let host = rest
+		.split(['/', '?', '#'])
+		.next()
+		.unwrap_or("")
+		.trim();
+	if host.is_empty() {
+		String::from(DEFAULT_BASE_URL)
+	} else {
+		format!("{scheme}{host}")
+	}
+}
+
+fn current_base_url() -> String {
+	defaults_get::<String>("url")
+		.map(|s| normalize_base_url(&s))
+		.unwrap_or_else(|| String::from(DEFAULT_BASE_URL))
+}
 
 fn build_web_cookie_header() -> Option<String> {
 	let map = defaults_get_map("web_login")?;
@@ -70,17 +100,20 @@ fn extract_json_string(text: &str, key: &str) -> Option<String> {
 	None
 }
 
-fn fetch_login_nonce(fallback_html: Option<&str>) -> String {
-	let req = attach_auth_cookies(Request::post(AJAX_URL).unwrap())
-		.header("Content-Type", "application/x-www-form-urlencoded")
-		.header("X-Requested-With", "XMLHttpRequest")
-		.header("Origin", BASE_URL)
-		.header("Referer", &format!("{BASE_URL}/"))
-		.body("action=wp_manga_refresh_nonce");
-	if let Ok(text) = req.string() {
-		if let Some(nonce) = extract_json_string(&text, "nonce") {
-			if !nonce.is_empty() {
-				return nonce;
+fn fetch_login_nonce(base: &str, fallback_html: Option<&str>) -> String {
+	let ajax_url = format!("{base}/wp-admin/admin-ajax.php");
+	if let Ok(req) = Request::post(&ajax_url) {
+		let req = attach_auth_cookies(req)
+			.header("Content-Type", "application/x-www-form-urlencoded")
+			.header("X-Requested-With", "XMLHttpRequest")
+			.header("Origin", base)
+			.header("Referer", &format!("{base}/"))
+			.body("action=wp_manga_refresh_nonce");
+		if let Ok(text) = req.string() {
+			if let Some(nonce) = extract_json_string(&text, "nonce") {
+				if !nonce.is_empty() {
+					return nonce;
+				}
 			}
 		}
 	}
@@ -98,19 +131,21 @@ fn fetch_login_nonce(fallback_html: Option<&str>) -> String {
 }
 
 fn perform_basic_login(username: &str, password: &str) -> Result<bool> {
-	let home_text = Request::get(&format!("{BASE_URL}/"))?.string().ok();
-	let nonce = fetch_login_nonce(home_text.as_deref());
+	let base = current_base_url();
+	let ajax_url = format!("{base}/wp-admin/admin-ajax.php");
+	let home_text = Request::get(&format!("{base}/"))?.string().ok();
+	let nonce = fetch_login_nonce(&base, home_text.as_deref());
 	let body = format!(
 		"action=wp_manga_signin&login={}&pass={}&rememberme=forever&g-recaptcha-response=&nonce={}",
 		encode_uri(username),
 		encode_uri(password),
 		encode_uri(&nonce)
 	);
-	let resp = Request::post(AJAX_URL)?
+	let resp = Request::post(&ajax_url)?
 		.header("Content-Type", "application/x-www-form-urlencoded")
 		.header("X-Requested-With", "XMLHttpRequest")
-		.header("Origin", BASE_URL)
-		.header("Referer", &format!("{BASE_URL}/"))
+		.header("Origin", &base)
+		.header("Referer", &format!("{base}/"))
 		.body(body)
 		.send()?;
 	let has_wp_cookie = resp
@@ -123,7 +158,7 @@ fn perform_basic_login(username: &str, password: &str) -> Result<bool> {
 	if has_wp_cookie || json_success {
 		return Ok(true);
 	}
-	if let Ok(check) = Request::get(&format!("{BASE_URL}/"))?.html() {
+	if let Ok(check) = Request::get(&format!("{base}/"))?.html() {
 		return Ok(check.select_first("body.logged-in").is_some());
 	}
 	Ok(false)
@@ -166,16 +201,25 @@ fn encode_uri(input: &str) -> String {
 }
 
 fn extract_key(url: &str) -> Option<String> {
-	let trimmed = url.trim().trim_end_matches('/');
-	let path = if let Some(rest) = trimmed.strip_prefix("https://miwumh.com/") {
-		rest
-	} else if let Some(rest) = trimmed.strip_prefix("http://miwumh.com/") {
-		rest
+	let without_query = url.trim().split(['?', '#']).next().unwrap_or("");
+	let trimmed = without_query.trim_end_matches('/');
+	let lower = trimmed.to_ascii_lowercase();
+	let path = if lower.starts_with("https://") {
+		match trimmed[8..].find('/') {
+			Some(idx) => &trimmed[8 + idx + 1..],
+			None => "",
+		}
+	} else if lower.starts_with("http://") {
+		match trimmed[7..].find('/') {
+			Some(idx) => &trimmed[7 + idx + 1..],
+			None => "",
+		}
 	} else if let Some(rest) = trimmed.strip_prefix('/') {
 		rest
 	} else {
 		trimmed
 	};
+	let path = path.trim_matches('/');
 	if path.is_empty() {
 		None
 	} else {
@@ -184,7 +228,44 @@ fn extract_key(url: &str) -> Option<String> {
 }
 
 fn full_url(key: &str) -> String {
-	format!("{BASE_URL}/{}/", key.trim_matches('/'))
+	let base = current_base_url();
+	let clean = extract_key(key).unwrap_or_else(|| String::from(key.trim_matches('/')));
+	format!("{base}/{clean}/")
+}
+
+fn resolve_url(base: &str, raw: &str) -> Option<String> {
+	let s = raw.trim();
+	if s.is_empty() || s.starts_with("data:") {
+		return None;
+	}
+	let lower = s.to_ascii_lowercase();
+	if lower.starts_with("https://") || lower.starts_with("http://") {
+		Some(String::from(s))
+	} else if s.starts_with("//") {
+		Some(format!("https:{s}"))
+	} else if s.starts_with('/') {
+		Some(format!("{base}{s}"))
+	} else {
+		Some(format!("{base}/{s}"))
+	}
+}
+
+fn extract_img_url(img: &Element, base: &str) -> Option<String> {
+	for attr in [
+		"abs:data-src",
+		"abs:data-lazy-src",
+		"abs:src",
+		"data-src",
+		"data-lazy-src",
+		"src",
+	] {
+		if let Some(raw) = img.attr(attr) {
+			if let Some(resolved) = resolve_url(base, &raw) {
+				return Some(resolved);
+			}
+		}
+	}
+	None
 }
 
 fn parse_status(text: &str) -> MangaStatus {
@@ -247,7 +328,7 @@ fn parse_relative_or_date(text: &str) -> Option<i64> {
 	None
 }
 
-fn parse_manga_items(html: &Document) -> MangaPageResult {
+fn parse_manga_items(html: &Document, base: &str) -> MangaPageResult {
 	let mut entries = Vec::new();
 
 	if let Some(items) = html.select("article.mkjp-sr__item") {
@@ -262,11 +343,9 @@ fn parse_manga_items(html: &Document) -> MangaPageResult {
 				continue;
 			};
 			let title = link.text().unwrap_or_default();
-			let cover = item.select_first(".mkjp-sr__cover img").and_then(|img| {
-				img.attr("abs:data-src")
-					.or_else(|| img.attr("data-src"))
-					.or_else(|| img.attr("abs:src"))
-			});
+			let cover = item
+				.select_first(".mkjp-sr__cover img")
+				.and_then(|img| extract_img_url(&img, base));
 			let status = item
 				.select_first(".mkjp-sr__status")
 				.and_then(|el| el.text())
@@ -295,11 +374,9 @@ fn parse_manga_items(html: &Document) -> MangaPageResult {
 					continue;
 				};
 				let title = link.text().unwrap_or_default();
-				let cover = item.select_first(".item-thumb img").and_then(|img| {
-					img.attr("abs:data-src")
-						.or_else(|| img.attr("data-src"))
-						.or_else(|| img.attr("abs:src"))
-				});
+				let cover = item
+					.select_first(".item-thumb img")
+					.and_then(|img| extract_img_url(&img, base));
 				entries.push(Manga {
 					key,
 					title,
@@ -323,11 +400,9 @@ fn parse_manga_items(html: &Document) -> MangaPageResult {
 					continue;
 				};
 				let title = link.text().unwrap_or_default();
-				let cover = item.select_first(".mkjp-rk__cover img").and_then(|img| {
-					img.attr("abs:data-src")
-						.or_else(|| img.attr("data-src"))
-						.or_else(|| img.attr("abs:src"))
-				});
+				let cover = item
+					.select_first(".mkjp-rk__cover img")
+					.and_then(|img| extract_img_url(&img, base));
 				entries.push(Manga {
 					key,
 					title,
@@ -369,11 +444,12 @@ impl Source for MiwuSource {
 		page: i32,
 		filters: Vec<FilterValue>,
 	) -> Result<MangaPageResult> {
+		let base = current_base_url();
 		let q = query.unwrap_or_default();
 		let mut url = if page > 1 {
-			format!("{BASE_URL}/page/{page}/?s={}&post_type=wp-manga", encode_uri(&q))
+			format!("{base}/page/{page}/?s={}&post_type=wp-manga", encode_uri(&q))
 		} else {
-			format!("{BASE_URL}/?s={}&post_type=wp-manga", encode_uri(&q))
+			format!("{base}/?s={}&post_type=wp-manga", encode_uri(&q))
 		};
 
 		let mut has_sort = false;
@@ -406,11 +482,11 @@ impl Source for MiwuSource {
 					} else {
 						url = if page > 1 {
 							format!(
-								"{BASE_URL}/page/{page}/?s={}&post_type=wp-manga",
+								"{base}/page/{page}/?s={}&post_type=wp-manga",
 								encode_uri(&value)
 							)
 						} else {
-							format!("{BASE_URL}/?s={}&post_type=wp-manga", encode_uri(&value))
+							format!("{base}/?s={}&post_type=wp-manga", encode_uri(&value))
 						};
 					}
 				}
@@ -428,7 +504,7 @@ impl Source for MiwuSource {
 		}
 
 		let html = get_html(&url)?;
-		Ok(parse_manga_items(&html))
+		Ok(parse_manga_items(&html, &base))
 	}
 
 	fn get_manga_update(
@@ -437,6 +513,7 @@ impl Source for MiwuSource {
 		needs_details: bool,
 		needs_chapters: bool,
 	) -> Result<Manga> {
+		let base = current_base_url();
 		let url = full_url(&manga.key);
 		let mut html = get_html(&url)?;
 
@@ -451,11 +528,10 @@ impl Source for MiwuSource {
 			if let Some(title) = html.select_first(".mkjp-mh__title").and_then(|el| el.text()) {
 				manga.title = title;
 			}
-			if let Some(cover) = html.select_first(".mkjp-mh__cover img").and_then(|img| {
-				img.attr("abs:data-src")
-					.or_else(|| img.attr("data-src"))
-					.or_else(|| img.attr("abs:src"))
-			}) {
+			if let Some(cover) = html
+				.select_first(".mkjp-mh__cover img")
+				.and_then(|img| extract_img_url(&img, &base))
+			{
 				manga.cover = Some(cover);
 			}
 			let authors: Vec<String> = html
@@ -528,12 +604,11 @@ impl Source for MiwuSource {
 						.select_first(".chapter-release-date i")
 						.and_then(|el| el.text())
 						.and_then(|t| parse_relative_or_date(&t));
-					let thumbnail = li.select_first(".mkjp-chapter__thumb img").and_then(|img| {
-						img.attr("abs:data-src")
-							.or_else(|| img.attr("data-src"))
-							.or_else(|| img.attr("abs:src"))
-					});
+					let thumbnail = li
+						.select_first(".mkjp-chapter__thumb img")
+						.and_then(|img| extract_img_url(&img, &base));
 					let locked = li.select_first(".mkjp-ea-badge").is_some();
+					let ch_url = full_url(&key);
 					chapters.push(Chapter {
 						key,
 						title: if title_text.is_empty() {
@@ -543,7 +618,7 @@ impl Source for MiwuSource {
 						},
 						chapter_number,
 						date_uploaded,
-						url: Some(href),
+						url: Some(ch_url),
 						thumbnail,
 						locked,
 						..Default::default()
@@ -557,6 +632,7 @@ impl Source for MiwuSource {
 	}
 
 	fn get_page_list(&self, _manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
+		let base = current_base_url();
 		let url = full_url(&chapter.key);
 		let mut html = get_html(&url)?;
 
@@ -572,20 +648,11 @@ impl Source for MiwuSource {
 		let mut pages = Vec::new();
 		if let Some(imgs) = html.select(".reading-content img") {
 			for img in imgs {
-				let img_url = img
-					.attr("data-src")
-					.or_else(|| img.attr("data-lazy-src"))
-					.or_else(|| img.attr("abs:src"))
-					.or_else(|| img.attr("src"));
-				let Some(img_url) = img_url else {
+				let Some(img_url) = extract_img_url(&img, &base) else {
 					continue;
 				};
-				let trimmed = img_url.trim();
-				if trimmed.is_empty() || trimmed.starts_with("data:") {
-					continue;
-				}
 				pages.push(Page {
-					content: PageContent::url(trimmed),
+					content: PageContent::url(img_url),
 					..Default::default()
 				});
 			}
@@ -597,6 +664,7 @@ impl Source for MiwuSource {
 
 impl ListingProvider for MiwuSource {
 	fn get_manga_list(&self, listing: Listing, page: i32) -> Result<MangaPageResult> {
+		let base = current_base_url();
 		let path = match listing.id.as_str() {
 			"latest" => "",
 			"ongoing" => "ongoing-manhwa",
@@ -611,13 +679,13 @@ impl ListingProvider for MiwuSource {
 			_ => "",
 		};
 		let url = match (path.is_empty(), page > 1) {
-			(true, true) => format!("{BASE_URL}/page/{page}/"),
-			(true, false) => format!("{BASE_URL}/"),
-			(false, true) => format!("{BASE_URL}/{path}/page/{page}/"),
-			(false, false) => format!("{BASE_URL}/{path}/"),
+			(true, true) => format!("{base}/page/{page}/"),
+			(true, false) => format!("{base}/"),
+			(false, true) => format!("{base}/{path}/page/{page}/"),
+			(false, false) => format!("{base}/{path}/"),
 		};
 		let html = get_html(&url)?;
-		Ok(parse_manga_items(&html))
+		Ok(parse_manga_items(&html, &base))
 	}
 }
 
@@ -678,7 +746,14 @@ impl Home for MiwuSource {
 
 impl ImageRequestProvider for MiwuSource {
 	fn get_image_request(&self, url: String, _context: Option<PageContext>) -> Result<Request> {
-		Ok(attach_auth_cookies(Request::get(&url)?).header("Referer", &format!("{BASE_URL}/")))
+		let base = current_base_url();
+		Ok(attach_auth_cookies(Request::get(&url)?).header("Referer", &format!("{base}/")))
+	}
+}
+
+impl BaseUrlProvider for MiwuSource {
+	fn get_base_url(&self) -> Result<String> {
+		Ok(current_base_url())
 	}
 }
 
@@ -724,6 +799,7 @@ register_source!(
 	ListingProvider,
 	Home,
 	ImageRequestProvider,
+	BaseUrlProvider,
 	DeepLinkHandler,
 	BasicLoginHandler,
 	WebLoginHandler

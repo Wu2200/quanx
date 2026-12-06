@@ -1,8 +1,27 @@
 [
   {
     "type": "group",
+    "title": "站点",
+    "footer": "当网站更换新域名时可在此修改并点击完成，留空恢复默认网址。",
+    "items": [
+      {
+        "type": "text",
+        "key": "url",
+        "title": "更换网址",
+        "placeholder": "https://miwumh.com",
+        "autocapitalizationType": 0,
+        "keyboardType": 3,
+        "returnKeyType": 9,
+        "autocorrectionDisabled": true,
+        "default": "https://miwumh.com",
+        "refreshes": ["content", "listings"]
+      }
+    ]
+  },
+  {
+    "type": "group",
     "title": "账号",
-    "footer": "部分章节需要登录迷雾漫画账号后才能阅读。推荐使用账号密码登录；若提示登录失败，可先清除缓存或使用网页登录。",
+    "footer": "部分章节需要登录后才能阅读；更换网址后请使用账号密码登录。",
     "items": [
       {
         "type": "login",
@@ -13,7 +32,7 @@
       {
         "type": "login",
         "key": "web_login",
-        "title": "网页登录（备用）",
+        "title": "网页登录",
         "method": "web",
         "url": "https://miwumh.com/",
         "clearCookiesOnLogOut": true
