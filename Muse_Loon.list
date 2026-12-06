@@ -1,8 +1,8 @@
 # NAME: Muse
 # DESCRIPTION: Meta Muse AI Agent 核心分流规则（适用于 Loon）
 
-DOMAIN-SUFFIX,muse.ai
-DOMAIN-SUFFIX,museagent.com
-DOMAIN-SUFFIX,metaaivm.com
-DOMAIN-SUFFIX,metaaiusercontent.com
-DOMAIN-SUFFIX,ecto1usercontent.com
+DOMAIN-SUFFIX,muse.ai,Muse
+DOMAIN-SUFFIX,museagent.com,Muse
+DOMAIN-SUFFIX,metaaivm.com,Muse
+DOMAIN-SUFFIX,metaaiusercontent.com,Muse
+DOMAIN-SUFFIX,ecto1usercontent.com,Muse
