@@ -1,0 +1,17 @@
+[
+  {
+    "type": "group",
+    "title": "账号",
+    "footer": "部分章节需要登录迷雾漫画账号后才能阅读。",
+    "items": [
+      {
+        "type": "login",
+        "key": "login",
+        "title": "登录迷雾漫画",
+        "method": "web",
+        "url": "https://miwumh.com/",
+        "clearCookiesOnLogOut": true
+      }
+    ]
+  }
+]

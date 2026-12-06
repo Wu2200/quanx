@@ -1,0 +1,28 @@
+{
+  "info": {
+    "id": "zh.miwumh",
+    "name": "迷雾漫画",
+    "altNames": ["MIWU", "MIWU迷雾漫画"],
+    "version": 1,
+    "url": "https://miwumh.com",
+    "languages": ["zh"],
+    "contentRating": 2,
+    "minAppVersion": "0.7"
+  },
+  "listings": [
+    { "id": "latest", "name": "最新更新", "kind": 0 },
+    { "id": "ongoing", "name": "连载漫画", "kind": 0 },
+    { "id": "completed", "name": "完结漫画", "kind": 0 },
+    { "id": "new", "name": "新作", "kind": 0 },
+    { "id": "rankings", "name": "排行榜", "kind": 0 },
+    { "id": "zh-manhwa", "name": "韩漫", "kind": 0 },
+    { "id": "bl-manhwa", "name": "BL漫画", "kind": 0 },
+    { "id": "gl-manhwa", "name": "GL漫画", "kind": 0 },
+    { "id": "allages", "name": "全年龄", "kind": 0 },
+    { "id": "en-manhwa", "name": "英文漫画", "kind": 0 }
+  ],
+  "config": {
+    "supportsAuthorSearch": true,
+    "supportsTagSearch": true
+  }
+}

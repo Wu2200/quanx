@@ -1,0 +1,578 @@
+#![no_std]
+use aidoku::{
+	alloc::{String, Vec},
+	imports::{
+		html::Document,
+		net::Request,
+		std::{current_date, parse_date},
+	},
+	prelude::*,
+	Chapter, ContentRating, DeepLinkHandler, DeepLinkResult, FilterValue, Home, HomeComponent,
+	HomeComponentValue, HomeLayout, ImageRequestProvider, Link, Listing, ListingKind,
+	ListingProvider, Manga, MangaPageResult, MangaStatus, Page, PageContent, PageContext, Result,
+	Source, Viewer,
+};
+
+const BASE_URL: &str = "https://miwumh.com";
+const USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+
+struct MiwuSource;
+
+fn get_html(url: &str) -> Result<Document> {
+	Ok(Request::get(url)?
+		.header("User-Agent", USER_AGENT)
+		.header("Referer", BASE_URL)
+		.html()?)
+}
+
+fn encode_uri(input: &str) -> String {
+	let mut out = String::new();
+	for &b in input.as_bytes() {
+		match b {
+			b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+				out.push(b as char);
+			}
+			b' ' => out.push('+'),
+			_ => {
+				const HEX: &[u8; 16] = b"0123456789ABCDEF";
+				out.push('%');
+				out.push(HEX[(b >> 4) as usize] as char);
+				out.push(HEX[(b & 0x0F) as usize] as char);
+			}
+		}
+	}
+	out
+}
+
+fn extract_key(url: &str) -> Option<String> {
+	let trimmed = url.trim().trim_end_matches('/');
+	let path = if let Some(rest) = trimmed.strip_prefix("https://miwumh.com/") {
+		rest
+	} else if let Some(rest) = trimmed.strip_prefix("http://miwumh.com/") {
+		rest
+	} else if let Some(rest) = trimmed.strip_prefix('/') {
+		rest
+	} else {
+		trimmed
+	};
+	if path.is_empty() {
+		None
+	} else {
+		Some(String::from(path))
+	}
+}
+
+fn full_url(key: &str) -> String {
+	format!("{BASE_URL}/{}/", key.trim_matches('/'))
+}
+
+fn parse_status(text: &str) -> MangaStatus {
+	let t = text.trim();
+	if t.contains("连载") || t.contains("Ongoing") {
+		MangaStatus::Ongoing
+	} else if t.contains("完结") || t.contains("Completed") {
+		MangaStatus::Completed
+	} else if t.contains("停刊") || t.contains("Canceled") {
+		MangaStatus::Cancelled
+	} else if t.contains("休刊") || t.contains("On Hold") {
+		MangaStatus::Hiatus
+	} else {
+		MangaStatus::Unknown
+	}
+}
+
+fn parse_chapter_number(title: &str, key: &str) -> Option<f32> {
+	if let Some(idx) = key.find("c-") {
+		let rest = &key[idx + 2..];
+		let num: String = rest
+			.chars()
+			.take_while(|c| c.is_ascii_digit() || *c == '.')
+			.collect();
+		if let Ok(v) = num.parse::<f32>() {
+			return Some(v);
+		}
+	}
+	if let Some(idx) = title.find('第') {
+		let rest = &title[idx + '第'.len_utf8()..];
+		let num: String = rest
+			.chars()
+			.take_while(|c| c.is_ascii_digit() || *c == '.')
+			.collect();
+		if let Ok(v) = num.parse::<f32>() {
+			return Some(v);
+		}
+	}
+	None
+}
+
+fn parse_relative_or_date(text: &str) -> Option<i64> {
+	let t = text.trim();
+	if let Some(ts) = parse_date(t, "yyyy-MM-dd") {
+		return Some(ts);
+	}
+	let now = current_date();
+	let num_str: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+	if let Ok(n) = num_str.parse::<i64>() {
+		if t.contains("分钟前") {
+			return Some(now - n * 60);
+		} else if t.contains("小时前") {
+			return Some(now - n * 3600);
+		} else if t.contains("天前") {
+			return Some(now - n * 86400);
+		} else if t.contains("周前") {
+			return Some(now - n * 7 * 86400);
+		}
+	}
+	None
+}
+
+fn parse_manga_items(html: &Document) -> MangaPageResult {
+	let mut entries = Vec::new();
+
+	if let Some(items) = html.select("article.mkjp-sr__item") {
+		for item in items {
+			let Some(link) = item.select_first(".mkjp-sr__title a") else {
+				continue;
+			};
+			let Some(href) = link.attr("href") else {
+				continue;
+			};
+			let Some(key) = extract_key(&href) else {
+				continue;
+			};
+			let title = link.text().unwrap_or_default();
+			let cover = item.select_first(".mkjp-sr__cover img").and_then(|img| {
+				img.attr("abs:data-src")
+					.or_else(|| img.attr("data-src"))
+					.or_else(|| img.attr("abs:src"))
+			});
+			let status = item
+				.select_first(".mkjp-sr__status")
+				.and_then(|el| el.text())
+				.map(|t| parse_status(&t))
+				.unwrap_or(MangaStatus::Unknown);
+			entries.push(Manga {
+				key,
+				title,
+				cover,
+				status,
+				..Default::default()
+			});
+		}
+	}
+
+	if entries.is_empty() {
+		if let Some(items) = html.select(".page-item-detail") {
+			for item in items {
+				let Some(link) = item.select_first(".post-title a") else {
+					continue;
+				};
+				let Some(href) = link.attr("href") else {
+					continue;
+				};
+				let Some(key) = extract_key(&href) else {
+					continue;
+				};
+				let title = link.text().unwrap_or_default();
+				let cover = item.select_first(".item-thumb img").and_then(|img| {
+					img.attr("abs:data-src")
+						.or_else(|| img.attr("data-src"))
+						.or_else(|| img.attr("abs:src"))
+				});
+				entries.push(Manga {
+					key,
+					title,
+					cover,
+					..Default::default()
+				});
+			}
+		}
+	}
+
+	if entries.is_empty() {
+		if let Some(items) = html.select("article.mkjp-rk__card") {
+			for item in items {
+				let Some(link) = item.select_first(".mkjp-rk__name a") else {
+					continue;
+				};
+				let Some(href) = link.attr("href") else {
+					continue;
+				};
+				let Some(key) = extract_key(&href) else {
+					continue;
+				};
+				let title = link.text().unwrap_or_default();
+				let cover = item.select_first(".mkjp-rk__cover img").and_then(|img| {
+					img.attr("abs:data-src")
+						.or_else(|| img.attr("data-src"))
+						.or_else(|| img.attr("abs:src"))
+				});
+				entries.push(Manga {
+					key,
+					title,
+					cover,
+					..Default::default()
+				});
+			}
+		}
+	}
+
+	let has_next_page = html.select_first(".wp-pagenavi a.nextpostslink").is_some();
+	MangaPageResult {
+		entries,
+		has_next_page,
+	}
+}
+
+fn map_genre_tag(tag: &str) -> Option<&'static str> {
+	match tag.trim() {
+		"BL" => Some("bl"),
+		"全年龄" => Some("all-ages-manhwa"),
+		"动画" => Some("animation"),
+		"汉化同人志" => Some("doujinshi"),
+		"汉化日漫" => Some("manga"),
+		"英文漫画" => Some("en-manhwa"),
+		"韩漫" => Some("manhwa"),
+		_ => None,
+	}
+}
+
+impl Source for MiwuSource {
+	fn new() -> Self {
+		Self
+	}
+
+	fn get_search_manga_list(
+		&self,
+		query: Option<String>,
+		page: i32,
+		filters: Vec<FilterValue>,
+	) -> Result<MangaPageResult> {
+		let q = query.unwrap_or_default();
+		let mut url = if page > 1 {
+			format!("{BASE_URL}/page/{page}/?s={}&post_type=wp-manga", encode_uri(&q))
+		} else {
+			format!("{BASE_URL}/?s={}&post_type=wp-manga", encode_uri(&q))
+		};
+
+		let mut has_sort = false;
+		for filter in filters {
+			match filter {
+				FilterValue::Text { id, value } if id == "author" && !value.trim().is_empty() => {
+					url.push_str(&format!("&author={}", encode_uri(value.trim())));
+				}
+				FilterValue::Sort { id, index, .. } if id == "sort" => {
+					has_sort = true;
+					let order = match index {
+						1 => "latest",
+						2 => "rating",
+						3 => "views",
+						4 => "new-manga",
+						_ => "",
+					};
+					if !order.is_empty() {
+						url.push_str(&format!("&m_orderby={order}"));
+					}
+				}
+				FilterValue::MultiSelect { id, included, .. } if id == "genre" => {
+					for item in included {
+						url.push_str(&format!("&genre%5B%5D={}", encode_uri(&item)));
+					}
+				}
+				FilterValue::Select { id, value } if id == "genre" => {
+					if let Some(slug) = map_genre_tag(&value) {
+						url.push_str(&format!("&genre%5B%5D={slug}"));
+					} else {
+						url = if page > 1 {
+							format!(
+								"{BASE_URL}/page/{page}/?s={}&post_type=wp-manga",
+								encode_uri(&value)
+							)
+						} else {
+							format!("{BASE_URL}/?s={}&post_type=wp-manga", encode_uri(&value))
+						};
+					}
+				}
+				FilterValue::MultiSelect { id, included, .. } if id == "status" => {
+					for item in included {
+						url.push_str(&format!("&status%5B%5D={}", encode_uri(&item)));
+					}
+				}
+				_ => {}
+			}
+		}
+
+		if !has_sort && q.is_empty() {
+			url.push_str("&m_orderby=latest");
+		}
+
+		let html = get_html(&url)?;
+		Ok(parse_manga_items(&html))
+	}
+
+	fn get_manga_update(
+		&self,
+		mut manga: Manga,
+		needs_details: bool,
+		needs_chapters: bool,
+	) -> Result<Manga> {
+		let url = full_url(&manga.key);
+		let html = get_html(&url)?;
+
+		if needs_details {
+			if let Some(title) = html.select_first(".mkjp-mh__title").and_then(|el| el.text()) {
+				manga.title = title;
+			}
+			if let Some(cover) = html.select_first(".mkjp-mh__cover img").and_then(|img| {
+				img.attr("abs:data-src")
+					.or_else(|| img.attr("data-src"))
+					.or_else(|| img.attr("abs:src"))
+			}) {
+				manga.cover = Some(cover);
+			}
+			let authors: Vec<String> = html
+				.select(".mkjp-mh__by a")
+				.map(|list| list.filter_map(|el| el.text()).collect())
+				.unwrap_or_default();
+			if !authors.is_empty() {
+				manga.authors = Some(authors);
+			}
+			manga.description = html
+				.select_first(".mkjp-summary__text")
+				.and_then(|el| el.text());
+
+			let mut tags = Vec::new();
+			if let Some(genres) = html.select(".mkjp-mh__genres a") {
+				for g in genres {
+					if let Some(t) = g.text() {
+						if !tags.contains(&t) {
+							tags.push(t);
+						}
+					}
+				}
+			}
+			if let Some(tag_els) = html.select(".mkjp-md__tags .tags-content a") {
+				for el in tag_els {
+					if let Some(t) = el.text() {
+						if !tags.contains(&t) {
+							tags.push(t);
+						}
+					}
+				}
+			}
+			let is_safe = tags.iter().any(|t| t == "全年龄");
+			if !tags.is_empty() {
+				manga.tags = Some(tags);
+			}
+			manga.status = html
+				.select_first(".mkjp-mh__badge")
+				.and_then(|el| el.text())
+				.map(|t| parse_status(&t))
+				.unwrap_or(MangaStatus::Unknown);
+			manga.content_rating = if is_safe {
+				ContentRating::Safe
+			} else {
+				ContentRating::NSFW
+			};
+			manga.viewer = Viewer::Webtoon;
+			manga.url = Some(url);
+		}
+
+		if needs_chapters {
+			let mut chapters = Vec::new();
+			if let Some(items) = html.select("li.mkjp-chapter") {
+				for li in items {
+					let link = li
+						.select_first(".mkjp-chapter__text a")
+						.or_else(|| li.select_first("a[href*='/manhwa/']"));
+					let Some(link) = link else {
+						continue;
+					};
+					let Some(href) = link.attr("href") else {
+						continue;
+					};
+					let Some(key) = extract_key(&href) else {
+						continue;
+					};
+					let title_text = link.text().unwrap_or_default();
+					let chapter_number = parse_chapter_number(&title_text, &key);
+					let date_uploaded = li
+						.select_first(".chapter-release-date i")
+						.and_then(|el| el.text())
+						.and_then(|t| parse_relative_or_date(&t));
+					let thumbnail = li.select_first(".mkjp-chapter__thumb img").and_then(|img| {
+						img.attr("abs:data-src")
+							.or_else(|| img.attr("data-src"))
+							.or_else(|| img.attr("abs:src"))
+					});
+					let locked = li.select_first(".mkjp-ea-badge").is_some();
+					chapters.push(Chapter {
+						key,
+						title: if title_text.is_empty() {
+							None
+						} else {
+							Some(title_text)
+						},
+						chapter_number,
+						date_uploaded,
+						url: Some(href),
+						thumbnail,
+						locked,
+						..Default::default()
+					});
+				}
+			}
+			manga.chapters = Some(chapters);
+		}
+
+		Ok(manga)
+	}
+
+	fn get_page_list(&self, _manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
+		let url = full_url(&chapter.key);
+		let html = get_html(&url)?;
+
+		if html.select_first(".mkjp-ea-lock").is_some() {
+			bail!("本章节需要登录后阅读，请在图源设置中登录迷雾漫画账号");
+		}
+
+		let mut pages = Vec::new();
+		if let Some(imgs) = html.select(".reading-content img") {
+			for img in imgs {
+				let img_url = img
+					.attr("data-src")
+					.or_else(|| img.attr("data-lazy-src"))
+					.or_else(|| img.attr("abs:src"))
+					.or_else(|| img.attr("src"));
+				let Some(img_url) = img_url else {
+					continue;
+				};
+				let trimmed = img_url.trim();
+				if trimmed.is_empty() || trimmed.starts_with("data:") {
+					continue;
+				}
+				pages.push(Page {
+					content: PageContent::url(trimmed),
+					..Default::default()
+				});
+			}
+		}
+
+		Ok(pages)
+	}
+}
+
+impl ListingProvider for MiwuSource {
+	fn get_manga_list(&self, listing: Listing, page: i32) -> Result<MangaPageResult> {
+		let path = match listing.id.as_str() {
+			"latest" => "",
+			"ongoing" => "ongoing-manhwa",
+			"completed" => "end-manhwa",
+			"new" => "new-manhwa",
+			"rankings" => "rankings",
+			"zh-manhwa" => "zh-manhwa",
+			"bl-manhwa" => "bl-manhwa",
+			"gl-manhwa" => "gl-manhwa",
+			"allages" => "allages-manhwa",
+			"en-manhwa" => "en-manhwa",
+			_ => "",
+		};
+		let url = match (path.is_empty(), page > 1) {
+			(true, true) => format!("{BASE_URL}/page/{page}/"),
+			(true, false) => format!("{BASE_URL}/"),
+			(false, true) => format!("{BASE_URL}/{path}/page/{page}/"),
+			(false, false) => format!("{BASE_URL}/{path}/"),
+		};
+		let html = get_html(&url)?;
+		Ok(parse_manga_items(&html))
+	}
+}
+
+impl Home for MiwuSource {
+	fn get_home(&self) -> Result<HomeLayout> {
+		let latest_res = self.get_manga_list(
+			Listing {
+				id: String::from("latest"),
+				name: String::from("最新更新"),
+				kind: ListingKind::Default,
+			},
+			1,
+		)?;
+		let rankings_res = self.get_manga_list(
+			Listing {
+				id: String::from("rankings"),
+				name: String::from("排行榜"),
+				kind: ListingKind::Default,
+			},
+			1,
+		)?;
+
+		let mut components = Vec::new();
+		if !latest_res.entries.is_empty() {
+			components.push(HomeComponent {
+				title: Some(String::from("最新更新")),
+				subtitle: None,
+				value: HomeComponentValue::Scroller {
+					entries: latest_res.entries.into_iter().map(Link::from).collect(),
+					listing: Some(Listing {
+						id: String::from("latest"),
+						name: String::from("最新更新"),
+						kind: ListingKind::Default,
+					}),
+				},
+			});
+		}
+		if !rankings_res.entries.is_empty() {
+			components.push(HomeComponent {
+				title: Some(String::from("排行榜")),
+				subtitle: None,
+				value: HomeComponentValue::MangaList {
+					ranking: true,
+					page_size: Some(5),
+					entries: rankings_res.entries.into_iter().map(Link::from).collect(),
+					listing: Some(Listing {
+						id: String::from("rankings"),
+						name: String::from("排行榜"),
+						kind: ListingKind::Default,
+					}),
+				},
+			});
+		}
+		Ok(HomeLayout { components })
+	}
+}
+
+impl ImageRequestProvider for MiwuSource {
+	fn get_image_request(&self, url: String, _context: Option<PageContext>) -> Result<Request> {
+		Ok(Request::get(&url)?
+			.header("User-Agent", USER_AGENT)
+			.header("Referer", BASE_URL))
+	}
+}
+
+impl DeepLinkHandler for MiwuSource {
+	fn handle_deep_link(&self, url: String) -> Result<Option<DeepLinkResult>> {
+		let Some(path) = extract_key(&url) else {
+			return Ok(None);
+		};
+		let parts: Vec<&str> = path.split('/').collect();
+		if parts.len() >= 3 && parts[0] == "manhwa" {
+			return Ok(Some(DeepLinkResult::Chapter {
+				manga_key: format!("{}/{}", parts[0], parts[1]),
+				key: path,
+			}));
+		}
+		if parts.len() == 2 && parts[0] == "manhwa" {
+			return Ok(Some(DeepLinkResult::Manga { key: path }));
+		}
+		Ok(None)
+	}
+}
+
+register_source!(
+	MiwuSource,
+	ListingProvider,
+	Home,
+	ImageRequestProvider,
+	DeepLinkHandler
+);
