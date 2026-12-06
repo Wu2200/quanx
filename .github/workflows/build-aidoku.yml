@@ -21,14 +21,14 @@ jobs:
           targets: wasm32-unknown-unknown
       - run: cargo install --git https://github.com/Aidoku/aidoku-rs aidoku-cli
       - run: |
+          python3 aidoku/sources/zh.miwumh/make_icon.py
           mkdir -p aidoku/icons
-          base64 -d aidoku/sources/zh.miwumh/icon.b64 > aidoku/sources/zh.miwumh/res/icon.png
           cp aidoku/sources/zh.miwumh/res/icon.png aidoku/icons/zh.miwumh.png
           cd aidoku/sources/zh.miwumh
           aidoku package
           aidoku verify package.aix
           mv package.aix ../zh.miwumh-v1.aix
-          rm -rf target
+          rm -rf target res/icon.png
       - run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
