@@ -1,8 +1,5 @@
-# NAME: Muse
-# DESCRIPTION: Meta Muse AI Agent 核心分流规则（适用于 Quantumult X）
-
-HOST-SUFFIX,muse.ai,Muse
-HOST-SUFFIX,museagent.com,Muse
-HOST-SUFFIX,metaaivm.com,Muse
-HOST-SUFFIX,metaaiusercontent.com,Muse
-HOST-SUFFIX,ecto1usercontent.com,Muse
+DOMAIN-SUFFIX,muse.ai,Muse
+DOMAIN-SUFFIX,museagent.com,Muse
+DOMAIN-SUFFIX,metaaivm.com,Muse
+DOMAIN-SUFFIX,metaaiusercontent.com,Muse
+DOMAIN-SUFFIX,ecto1usercontent.com,Muse
